@@ -1,0 +1,240 @@
+package com.example.offlineplayer
+
+import android.app.Application
+import android.content.ComponentName
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.random.Random
+
+data class Playlist(
+    val id: String,
+    val name: String,
+    val icon: Int,
+    val trackIds: List<Long>,
+    val cover: String? = null
+)
+
+class PlayerViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val prefs = app.getSharedPreferences("player", 0)
+    private var controller: MediaController? = null
+
+    var library by mutableStateOf<List<Track>>(emptyList()); private set
+    var queue by mutableStateOf<List<Track>>(emptyList()); private set
+    var currentId by mutableStateOf<String?>(null); private set
+    var isPlaying by mutableStateOf(false); private set
+    var positionMs by mutableStateOf(0L); private set
+    var durationMs by mutableStateOf(0L); private set
+    var shuffle by mutableStateOf(false); private set
+    var repeatMode by mutableStateOf(Player.REPEAT_MODE_OFF); private set
+    var favorites by mutableStateOf(prefs.getStringSet("fav", emptySet())?.toSet() ?: emptySet()); private set
+    var playlists by mutableStateOf(loadPlaylists()); private set
+
+    val currentTrack: Track?
+        get() = currentId?.let { id ->
+            queue.firstOrNull { it.id.toString() == id } ?: library.firstOrNull { it.id.toString() == id }
+        }
+
+    init {
+        connect()
+        reload()
+        viewModelScope.launch {
+            while (isActive) {
+                controller?.let {
+                    positionMs = it.currentPosition.coerceAtLeast(0L)
+                    durationMs = it.duration.coerceAtLeast(0L)
+                }
+                delay(if (isPlaying) 400L else 1200L)
+            }
+        }
+    }
+
+    private fun connect() {
+        val app = getApplication<Application>()
+        val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+        val future = MediaController.Builder(app, token).buildAsync()
+        future.addListener({
+            val c = future.get()
+            controller = c
+            isPlaying = c.isPlaying
+            shuffle = c.shuffleModeEnabled
+            repeatMode = c.repeatMode
+            currentId = c.currentMediaItem?.mediaId
+            c.addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    isPlaying = playing
+                }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    currentId = mediaItem?.mediaId
+                    // When a track ends and the next one starts on its own, keep it playing.
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) c.play()
+                }
+
+                override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                    shuffle = shuffleModeEnabled
+                }
+
+                override fun onRepeatModeChanged(repeatMode: Int) {
+                    this@PlayerViewModel.repeatMode = repeatMode
+                }
+            })
+        }, ContextCompat.getMainExecutor(app))
+    }
+
+    fun reload() {
+        viewModelScope.launch {
+            library = withContext(Dispatchers.IO) { loadTracks(getApplication()) }
+        }
+    }
+
+    fun play(list: List<Track>, startIndex: Int) {
+        val c = controller ?: return
+        if (list.isEmpty()) return
+        queue = list
+        c.setMediaItems(list.map { it.toMediaItem() }, startIndex, 0L)
+        c.prepare()
+        c.play()
+    }
+
+    fun playAll(list: List<Track>, shuffled: Boolean) {
+        val c = controller ?: return
+        if (list.isEmpty()) return
+        c.shuffleModeEnabled = shuffled
+        play(list, if (shuffled) Random.nextInt(list.size) else 0)
+    }
+
+    fun togglePlay() {
+        controller?.let { if (it.isPlaying) it.pause() else it.play() }
+    }
+
+    fun next() {
+        controller?.seekToNext()
+    }
+
+    fun previous() {
+        controller?.seekToPrevious()
+    }
+
+    fun seekTo(ms: Long) {
+        controller?.seekTo(ms)
+    }
+
+    fun toggleShuffle() {
+        controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled }
+    }
+
+    fun cycleRepeat() {
+        controller?.let {
+            it.repeatMode = when (it.repeatMode) {
+                Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                else -> Player.REPEAT_MODE_OFF
+            }
+        }
+    }
+
+    fun toggleFavorite(id: Long) {
+        val key = id.toString()
+        favorites = if (key in favorites) favorites - key else favorites + key
+        prefs.edit().putStringSet("fav", favorites).apply()
+    }
+
+    fun favoriteTracks(): List<Track> = library.filter { it.id.toString() in favorites }
+
+    // ---- Playlists ----
+
+    fun playlistTracks(id: String): List<Track> {
+        val p = playlists.firstOrNull { it.id == id } ?: return emptyList()
+        val byId = library.associateBy { it.id }
+        return p.trackIds.mapNotNull { byId[it] }
+    }
+
+    fun createPlaylist(name: String) {
+        val p = Playlist(System.currentTimeMillis().toString(), name.trim(), 0, emptyList())
+        playlists = playlists + p
+        savePlaylists()
+    }
+
+    fun deletePlaylist(id: String) {
+        playlists = playlists.filter { it.id != id }
+        savePlaylists()
+    }
+
+    fun setPlaylistIcon(id: String, icon: Int) {
+        playlists = playlists.map { if (it.id == id) it.copy(icon = icon) else it }
+        savePlaylists()
+    }
+
+    fun setPlaylistCover(id: String, uri: String) {
+        playlists = playlists.map { if (it.id == id) it.copy(cover = uri) else it }
+        savePlaylists()
+    }
+
+    fun toggleTrackInPlaylist(playlistId: String, trackId: Long) {
+        playlists = playlists.map { p ->
+            when {
+                p.id != playlistId -> p
+                trackId in p.trackIds -> p.copy(trackIds = p.trackIds - trackId)
+                else -> p.copy(trackIds = p.trackIds + trackId)
+            }
+        }
+        savePlaylists()
+    }
+
+    private fun savePlaylists() {
+        val arr = JSONArray()
+        playlists.forEach { p ->
+            arr.put(JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("icon", p.icon)
+                put("cover", p.cover ?: "")
+                put("tracks", JSONArray(p.trackIds))
+            })
+        }
+        prefs.edit().putString("playlists", arr.toString()).apply()
+    }
+
+    private fun loadPlaylists(): List<Playlist> = try {
+        val raw = prefs.getString("playlists", null)
+        if (raw.isNullOrBlank()) {
+            emptyList()
+        } else {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                val ids = o.getJSONArray("tracks")
+                Playlist(
+                    o.getString("id"),
+                    o.getString("name"),
+                    o.getInt("icon"),
+                    List(ids.length()) { ids.getLong(it) },
+                    o.optString("cover", "").ifEmpty { null }
+                )
+            }
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    override fun onCleared() {
+        controller?.release()
+        super.onCleared()
+    }
+}
